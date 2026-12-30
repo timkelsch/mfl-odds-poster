@@ -1,4 +1,6 @@
 """Unit tests for the MflOddsPosterStack CDK stack (prod and test variants)."""
+import json
+
 import aws_cdk as core
 import aws_cdk.assertions as assertions
 import pytest
@@ -52,9 +54,52 @@ def test_prod_schedule_fires_wednesday_afternoon_in_season_only(prod: assertions
     )
 
 
-def test_test_stack_has_no_schedule(test_stack: assertions.Template) -> None:
-    """The test stack only runs when CI invokes it."""
-    test_stack.resource_count_is("AWS::Events::Rule", 0)
+def test_prod_has_only_the_wednesday_schedule(prod: assertions.Template) -> None:
+    """Prod never runs a preview."""
+    prod.resource_count_is("AWS::Events::Rule", 1)
+
+
+def test_test_stack_previews_playoff_rounds_on_mondays(test_stack: assertions.Template) -> None:
+    """Mondays 22:00 UTC in Jan/Feb, two days ahead of prod's Wednesday post, flagged as a preview."""
+    test_stack.resource_count_is("AWS::Events::Rule", 1)
+    rule, = test_stack.find_resources("AWS::Events::Rule").values()
+    assert rule["Properties"]["ScheduleExpression"] == "cron(0 22 ? 1,2 2 *)"
+    assert rule["Properties"]["State"] == "ENABLED"
+    target, = rule["Properties"]["Targets"]
+    assert json.loads(target["Input"]) == {"look_ahead_days": 2, "preview": True}
+    gather_id = next(k for k, v in test_stack.find_resources("AWS::Lambda::Function").items()
+                     if v["Properties"].get("Handler") == GATHER)
+    assert target["Arn"] == {"Fn::GetAtt": [gather_id, "Arn"]}
+
+
+def test_prod_schedule_sends_no_look_ahead(prod: assertions.Template) -> None:
+    """Prod posts for the real date."""
+    rule, = prod.find_resources("AWS::Events::Rule").values()
+    target, = rule["Properties"]["Targets"]
+    assert "Input" not in target
+
+
+@pytest.mark.parametrize("fixture, notify_failures", [("prod", True), ("test_stack", False)])
+def test_gather_can_email_through_its_own_topic(fixture: str, notify_failures: bool,
+                                                request: pytest.FixtureRequest) -> None:
+    """One SNS topic per stack; only prod emails on every failed post."""
+    template = request.getfixturevalue(fixture)
+    template.resource_count_is("AWS::SNS::Topic", 1)
+    # The owner subscribes by hand, so no address ever sits in the repo.
+    template.resource_count_is("AWS::SNS::Subscription", 0)
+    topic_id, = template.find_resources("AWS::SNS::Topic")
+    env = _functions(template)[GATHER]["Environment"]["Variables"]
+    assert env["ALERT_TOPIC_ARN"] == {"Ref": topic_id}
+    assert (env.get("NOTIFY_FAILURES") == "true") is notify_failures
+    assert "ALERT_TOPIC_ARN" not in _functions(template)[POSTER]["Environment"]["Variables"]
+    publish = [
+        stmt
+        for policy in template.find_resources("AWS::IAM::Policy").values()
+        for stmt in policy["Properties"]["PolicyDocument"]["Statement"]
+        if stmt["Action"] == "sns:Publish"
+    ]
+    assert [stmt["Resource"] for stmt in publish] == [{"Ref": topic_id}]
+    assert "AlertTopicArn" in template.find_outputs("*")
 
 
 @pytest.mark.parametrize("fixture", ["prod", "test_stack"])

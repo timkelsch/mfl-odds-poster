@@ -12,6 +12,7 @@ import post
 
 REQUEST_TIMEOUT_SECONDS = 10
 _BR = re.compile(r"<br\s*/?>", re.IGNORECASE)
+LOOK_AHEAD_ENV_VAR = "E2E_LOOK_AHEAD_DAYS"
 
 
 def as_list(value) -> list:
@@ -76,29 +77,36 @@ def first_post(thread_export: dict) -> dict:
     return {"franchise": opening.get("franchise"), "body": opening.get("body", "")}
 
 
-def in_season(day: dt.date) -> bool:
-    """Whether the odds API should return games (Sep 1 to Feb 14).
+def threads_since(threads: list[dict], since: dt.datetime) -> list[dict]:
+    """Return every thread posted to at or after ``since``, whatever its subject.
 
     Args:
-        day: Date to classify.
+        threads: ``messageBoard.thread`` entries.
+        since: Test start time (timezone-aware).
 
     Returns:
-        bool: True during the NFL regular season and playoffs.
+        list[dict]: New threads; empty when the run posted nothing.
     """
-    return day.month >= 9 or day.month == 1 or (day.month == 2 and day.day <= 14)
+    cutoff = since.timestamp()
+    return [t for t in threads if float(t.get("lastPostTime", 0)) >= cutoff]
 
 
-def expected_subject(now: dt.datetime) -> str:
-    """Subject the poster should have used, from its own week math.
+def gather_event(env: dict) -> dict:
+    """Build the gather lambda's invoke event from the e2e environment.
 
     Args:
-        now: Time the gather lambda ran (UTC).
+        env: Environment mapping. ``E2E_LOOK_AHEAD_DAYS=2`` builds the post
+            for the window two days from now (e.g. Monday -> Wednesday).
 
     Returns:
-        str: e.g. ``"Week 10: Three-Leg Parlay"``.
+        dict: ``{}`` or ``{"look_ahead_days": n}``. Never sets ``preview``,
+        so e2e runs do not send email.
+
+    Raises:
+        ValueError: If ``E2E_LOOK_AHEAD_DAYS`` is not an integer.
     """
-    week_1_start, _ = post.get_week_start_end(post.get_current_nfl_season_first_day())
-    return f"Week {post.get_current_nfl_week(week_1_start, now)}: Three-Leg Parlay"
+    raw = env.get(LOOK_AHEAD_ENV_VAR, "")
+    return {"look_ahead_days": int(raw)} if raw else {}
 
 
 def export(host: str, cookie: str, params: dict) -> dict:

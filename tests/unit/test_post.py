@@ -44,80 +44,6 @@ def test_get_season_year(today: dt.date, expected: int) -> None:
     assert post.get_season_year(today) == expected
 
 
-@pytest.mark.parametrize("season_year, expected", [
-    (2024, dt.date(2024, 9, 5)),
-    (2025, dt.date(2025, 9, 4)),
-    (2026, dt.date(2026, 9, 10)),
-    (2027, dt.date(2027, 9, 9)),
-])
-def test_get_default_season_first_day(season_year: int, expected: dt.date) -> None:
-    """Kickoff is the Thursday after Labor Day."""
-    kickoff = post.get_default_season_first_day(season_year)
-    assert kickoff.date() == expected
-    assert kickoff.weekday() == 3
-    assert kickoff.tzinfo is UTC
-
-
-def test_week_one_covers_wednesday_opener() -> None:
-    """The 2026 Wednesday opener still lands in Week 1; later weeks count up."""
-    week_1_start, _ = post.get_week_start_end(post.get_default_season_first_day(2026))
-    assert week_1_start == dt.datetime(2026, 9, 8, tzinfo=UTC)
-    opener = dt.datetime(2026, 9, 10, 0, 20, tzinfo=UTC)  # Wed Sep 9, 20:20 ET
-    assert post.get_current_nfl_week(week_1_start, opener) == 1
-    assert post.get_current_nfl_week(week_1_start, dt.datetime(2026, 9, 16, 22, tzinfo=UTC)) == 2
-    assert post.get_current_nfl_week(week_1_start, dt.datetime(2027, 1, 6, 22, tzinfo=UTC)) == 18
-
-
-def test_season_first_day_falls_back_when_api_forbidden(monkeypatch: pytest.MonkeyPatch,
-                                                        caplog: pytest.LogCaptureFixture) -> None:
-    """A 403 (unsubscribed RapidAPI plan) must not break posting."""
-    monkeypatch.setattr(post, "YEAR", 2026)
-
-    def forbidden() -> dt.datetime:
-        raise requests.HTTPError("403 Client Error: Forbidden")
-
-    monkeypatch.setattr(post, "fetch_season_first_day_from_api", forbidden)
-    with caplog.at_level(logging.WARNING):
-        assert post.get_current_nfl_season_first_day().date() == dt.date(2026, 9, 10)
-    assert "using computed kickoff" in caplog.text
-
-
-def test_season_first_day_rejects_stale_api_season(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An API still serving last season (seen 2026-05-14) is ignored."""
-    monkeypatch.setattr(post, "YEAR", 2026)
-    monkeypatch.setattr(post, "fetch_season_first_day_from_api",
-                        lambda: dt.datetime(2025, 9, 4, 7, tzinfo=UTC))
-    assert post.get_current_nfl_season_first_day().date() == dt.date(2026, 9, 10)
-
-
-def test_season_first_day_uses_api_when_current(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A current-season API date wins over the computed one."""
-    monkeypatch.setattr(post, "YEAR", 2026)
-    api_date = dt.datetime(2026, 9, 9, 7, tzinfo=UTC)
-    monkeypatch.setattr(post, "fetch_season_first_day_from_api", lambda: api_date)
-    assert post.get_current_nfl_season_first_day() == api_date
-
-
-def test_fetch_season_first_day_parses_week_one(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Week 1 start is read from the Regular Season section."""
-    monkeypatch.setattr(post, "get_config", lambda _key: "k")
-    payload = {"sections": [
-        {"label": "Preseason", "entries": [{"label": "Week 1", "startDate": "2026-08-06T07:00Z"}]},
-        {"label": "Regular Season", "entries": [{"label": "Week 1", "startDate": "2026-09-09T07:00Z"}]},
-    ]}
-    monkeypatch.setattr(post.requests, "get", lambda *_a, **_k: _FakeResponse(payload))
-    assert post.fetch_season_first_day_from_api() == dt.datetime(2026, 9, 9, 7, tzinfo=UTC)
-
-
-def test_fetch_season_first_day_missing_week_one(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A response without Week 1 raises instead of returning garbage."""
-    monkeypatch.setattr(post, "get_config", lambda _key: "k")
-    monkeypatch.setattr(post.requests, "get",
-                        lambda *_a, **_k: _FakeResponse({"sections": [{"label": "Regular Season", "entries": []}]}))
-    with pytest.raises(ValueError):
-        post.fetch_season_first_day_from_api()
-
-
 def test_login_retries_until_cookie_and_never_logs_it(monkeypatch: pytest.MonkeyPatch,
                                                       caplog: pytest.LogCaptureFixture) -> None:
     """A 200 without a cookie is a failed attempt; the cookie never hits the logs."""
@@ -172,10 +98,18 @@ def test_post_success_returns_response(monkeypatch: pytest.MonkeyPatch) -> None:
     assert post.build_http_get_request("https://www46.example/2026/import", "cookie", {}) is ok
 
 
-def test_lambda_handler_requires_body() -> None:
-    """A malformed event fails fast, before logging in."""
+@pytest.mark.parametrize("event", [
+    {},
+    {"body": "odds"},
+    {"subject": "Week 1: Three-Leg Parlay"},
+    {"subject": "Week 1: Three-Leg Parlay", "body": ""},
+    {"subject": "", "body": "odds"},
+    None,
+])
+def test_lambda_handler_requires_subject_and_body(event: dict | None) -> None:
+    """A malformed event fails fast, before logging in: never post an empty thread."""
     with pytest.raises(ValueError):
-        post.lambda_handler({"body": {}}, None)
+        post.lambda_handler(event, None)
 
 
 class _FakeSsm:
@@ -208,12 +142,10 @@ def test_get_config_requires_parameter_name(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def _stub_handler_io(monkeypatch: pytest.MonkeyPatch) -> list:
-    """Stub login/host/season/post; return the list that captures (url, query)."""
+    """Stub login/host/post; return the list that captures (url, query)."""
     sent: list = []
     monkeypatch.setattr(post, "login", lambda: "cookie")
     monkeypatch.setattr(post, "get_host", lambda league_id: f"https://host-for-{league_id}")
-    monkeypatch.setattr(post, "get_current_nfl_season_first_day",
-                        lambda: dt.datetime(2026, 9, 10, 7, tzinfo=UTC))
 
     def fake_post(url: str, _cookie: str, query: dict) -> _FakeResponse:
         sent.append((url, query))
@@ -228,12 +160,24 @@ def test_lambda_handler_posts_to_configured_league(monkeypatch: pytest.MonkeyPat
     monkeypatch.setenv("LEAGUE_ID", "22744")
     monkeypatch.setenv("FRANCHISE_ID", "0008")
     sent = _stub_handler_io(monkeypatch)
-    post.lambda_handler({"body": {"body": "odds"}}, None)
+    monkeypatch.setattr(post, "YEAR", 2026)
+    result = post.lambda_handler({"subject": "Wild Card: Pick'em", "body": "odds"}, None)
     (url, query), = sent
     assert url.startswith("https://host-for-22744/")
     assert query["L"] == "22744"
     assert query["FRANCHISE_ID"] == "0008"
     assert query["BODY"] == "odds"
+    # The subject is whatever gather decided; the poster has no calendar of its own.
+    assert query["SUBJECT"] == "Wild Card: Pick'em"
+    assert result["statusCode"] == 200
+    assert result["league_url"] == "https://host-for-22744/2026/home/22744"
+
+
+def test_poster_has_no_calendar_or_schedule_api() -> None:
+    """Week and round logic lives in gather only; the lapsed RapidAPI schedule call is gone."""
+    for name in ("get_current_nfl_week", "get_current_nfl_season_first_day",
+                 "fetch_season_first_day_from_api", "get_week_start_end", "NFL_API_URL"):
+        assert not hasattr(post, name), name
 
 
 @pytest.mark.parametrize("missing", ["LEAGUE_ID", "FRANCHISE_ID"])
@@ -244,5 +188,5 @@ def test_lambda_handler_has_no_league_default(monkeypatch: pytest.MonkeyPatch, m
     monkeypatch.delenv(missing)
     sent = _stub_handler_io(monkeypatch)
     with pytest.raises(KeyError, match=missing):
-        post.lambda_handler({"body": {"body": "odds"}}, None)
+        post.lambda_handler({"subject": "Week 1: Three-Leg Parlay", "body": "odds"}, None)
     assert sent == []

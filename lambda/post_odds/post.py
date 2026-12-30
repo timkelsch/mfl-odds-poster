@@ -1,4 +1,4 @@
-"""Post the weekly NFL odds summary to the MyFantasyLeague message board."""
+"""Post the subject and body from the gather lambda to the MyFantasyLeague message board."""
 import datetime
 import json
 import logging
@@ -18,10 +18,6 @@ MFL_API_HOST = "https://api.myfantasyleague.com"
 ENV_VAR_CONFIG_PARAMETER = "CONFIG_PARAMETER_NAME"
 ENV_VAR_LEAGUE_ID = "LEAGUE_ID"
 ENV_VAR_FRANCHISE_ID = "FRANCHISE_ID"
-# checkov:skip=CKV_SECRET_6: not a secret
-NFL_API_URL = "https://nfl-football-api.p.rapidapi.com/nfl-whitelist"
-NFL_API_HOST = "nfl-football-api.p.rapidapi.com"
-CONFIG_KEY_NFL_API_API_KEY = "nfl-api-key"
 
 MFL_USER_COOKIE_KEY = "MFL_USER_ID"
 REQUEST_TYPE = "messageBoard"
@@ -49,149 +45,39 @@ YEAR = get_season_year()
 
 
 def lambda_handler(event: dict, _context: object) -> dict:
-    """Log in to MFL and post the odds body carried in the event.
+    """Log in to MFL and post the subject and body carried in the event.
 
     Args:
-        event: Payload from the gather lambda, ``{"body": {"body": "<html>"}}``.
+        event: Payload from the gather lambda, ``{"subject": "...", "body": "<html>"}``.
+            The gather lambda owns the calendar and decides the subject.
         _context: Lambda context (unused).
 
     Returns:
-        dict: ``statusCode`` and the MFL response text.
+        dict: ``statusCode``, the MFL response text and ``league_url``.
 
     Raises:
-        ValueError: If the event does not carry an odds body.
+        ValueError: If the event lacks a non-empty subject or body.
         KeyError: If ``LEAGUE_ID`` or ``FRANCHISE_ID`` is not set. There is
             deliberately no default, so a misconfigured stack cannot post to
             the prod league.
         RuntimeError: If MFL login, host lookup, or the post itself fails.
     """
-    try:
-        body = event["body"]["body"]
-    except (KeyError, TypeError) as exc:
-        raise ValueError("Event is missing ['body']['body'] from the gather lambda") from exc
+    subject = event.get("subject") if isinstance(event, dict) else None
+    body = event.get("body") if isinstance(event, dict) else None
+    if not isinstance(subject, str) or not subject or not isinstance(body, str) or not body:
+        raise ValueError("Event must carry a non-empty 'subject' and 'body' from the gather lambda")
 
     league_id = get_env_var(ENV_VAR_LEAGUE_ID)
     franchise_id = get_env_var(ENV_VAR_FRANCHISE_ID)
-    logger.info("Posting to league %s as franchise %s", league_id, franchise_id)
+    logger.info("Posting '%s' to league %s as franchise %s", subject, league_id, franchise_id)
 
     cookie = login()
     host = get_host(league_id)
 
-    first_day_regular_season = get_current_nfl_season_first_day()
-    week_1_start_date, _ = get_week_start_end(first_day_regular_season)
-    week = get_current_nfl_week(week_1_start_date, datetime.datetime.now(datetime.timezone.utc))
-    subject = f"Week {week}: Three-Leg Parlay"
-    logger.info("subject: %s", subject)
-
     query_object = build_query_object(REQUEST_TYPE, league_id, franchise_id, THREAD, subject, body)
     response = build_http_get_request(f"{host}/{YEAR}/{API}", cookie, query_object)
-    return {"statusCode": response.status_code, "body": response.text}
-
-
-def get_current_nfl_week(first_game_date: datetime.datetime, input_date: datetime.datetime) -> int:
-    """Calculate the NFL week number for a date.
-
-    Args:
-        first_game_date: Start of Week 1 (already normalized to its Tuesday).
-        input_date: Date to classify.
-
-    Returns:
-        int: NFL week number, 1-based.
-    """
-    days_since_first_game = (input_date - first_game_date).days
-    logger.info("days_since_first_game: %s", days_since_first_game)
-    return days_since_first_game // 7 + 1
-
-
-def get_default_season_first_day(season_year: int) -> datetime.datetime:
-    """Compute the regular-season kickoff without any external API.
-
-    Since 2002 the NFL has opened on the Thursday after Labor Day (the first
-    Monday of September). Occasional Wednesday openers (e.g. 2026) still fall
-    inside the same Tuesday-anchored Week 1 window.
-
-    Args:
-        season_year: NFL season year.
-
-    Returns:
-        datetime.datetime: Kickoff Thursday at 07:00 UTC (midnight Pacific).
-    """
-    sept_first = datetime.date(season_year, 9, 1)
-    labor_day = sept_first + datetime.timedelta(days=(7 - sept_first.weekday()) % 7)
-    kickoff = labor_day + datetime.timedelta(days=3)
-    return datetime.datetime(kickoff.year, kickoff.month, kickoff.day, 7, tzinfo=datetime.timezone.utc)
-
-
-def fetch_season_first_day_from_api() -> datetime.datetime:
-    """Fetch the regular-season Week 1 start date from the RapidAPI NFL schedule.
-
-    Returns:
-        datetime.datetime: Week 1 start date, timezone-aware.
-
-    Raises:
-        requests.RequestException: On network errors or non-2xx responses
-            (403 means the RapidAPI subscription is inactive).
-        ValueError: If the body is not JSON or lacks a Regular Season / Week 1 entry.
-    """
-    api_key = get_config(CONFIG_KEY_NFL_API_API_KEY)
-    headers = {"rapidapi-host": NFL_API_HOST, "rapidapi-key": api_key}
-    response = requests.get(NFL_API_URL, headers=headers, timeout=REQUEST_TIMEOUT_SECONDS)
-    response.raise_for_status()
-    data = response.json()
-    for section in data.get("sections", []):
-        if section.get("label") != "Regular Season":
-            continue
-        for entry in section.get("entries", []):
-            if entry.get("label") == "Week 1":
-                return datetime.datetime.fromisoformat(entry["startDate"])
-    raise ValueError("NFL schedule API response has no Regular Season / Week 1 entry")
-
-
-def get_current_nfl_season_first_day() -> datetime.datetime:
-    """Return the current season's Week 1 start, preferring the schedule API.
-
-    Falls back to the computed Labor Day rule when the API is unreachable,
-    unsubscribed, malformed, or still serving a previous season.
-
-    Returns:
-        datetime.datetime: Week 1 start date, timezone-aware.
-    """
-    fallback = get_default_season_first_day(YEAR)
-    try:
-        api_date = fetch_season_first_day_from_api()
-    except (requests.RequestException, ValueError, KeyError) as exc:
-        logger.warning("NFL schedule API unavailable (%s); using computed kickoff %s", exc, fallback.date())
-        return fallback
-    if api_date.year != YEAR:
-        logger.warning("NFL schedule API returned %s for season %s; using computed kickoff %s",
-                       api_date.date(), YEAR, fallback.date())
-        return fallback
-    logger.info("datetime_startDate: %s", api_date)
-    return api_date
-
-
-def get_week_start_end(date: datetime.datetime,
-                       week_start: int = 1) -> tuple[datetime.datetime, datetime.datetime]:
-    """Return the bounds of the NFL week containing ``date``.
-
-    Weeks are anchored on Tuesday (``week_start=1``) in whatever timezone
-    ``date`` carries. Only the start is used, to derive the week number.
-
-    Args:
-        date: Any datetime inside the week.
-        week_start: ``datetime.weekday()`` value that begins a week (0=Monday).
-
-    Returns:
-        tuple[datetime.datetime, datetime.datetime]: Week start (00:00) and end (23:59:59).
-    """
-    while date.weekday() != week_start:
-        date -= datetime.timedelta(days=1)
-
-    week_start_date = date.replace(hour=0, minute=0, second=0, microsecond=0)
-    week_end_date = (week_start_date + datetime.timedelta(days=6)
-                     ).replace(hour=23, minute=59, second=59, microsecond=999)
-
-    return week_start_date, week_end_date
+    return {"statusCode": response.status_code, "body": response.text,
+            "league_url": f"{host}/{YEAR}/home/{league_id}"}
 
 
 def build_query_object(request_type: str, league_id: str, franchise_id: str,

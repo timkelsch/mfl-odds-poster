@@ -49,22 +49,26 @@ def test_first_post_fails_clearly_on_unexpected_shape() -> None:
         mfl_board.first_post({"error": {"$t": "nope"}})
 
 
-@pytest.mark.parametrize("day, expected", [
-    (dt.date(2026, 9, 9), True),
-    (dt.date(2026, 12, 30), True),
-    (dt.date(2027, 2, 3), True),
-    (dt.date(2027, 2, 20), False),
-    (dt.date(2027, 6, 1), False),
-    (dt.date(2026, 8, 31), False),
+def test_threads_since_finds_any_new_thread() -> None:
+    """Used to prove that a no-games run created nothing, whatever its subject."""
+    start = dt.datetime(2027, 2, 3, 22, 0, tzinfo=UTC)
+    old = {"id": "1", "subject": "Wild Card: Pick'em", "lastPostTime": str(int(start.timestamp()) - 3600)}
+    new = {"id": "2", "subject": "anything", "lastPostTime": str(int(start.timestamp()) + 5)}
+    assert mfl_board.threads_since([old], start) == []
+    assert mfl_board.threads_since([old, new], start) == [new]
+
+
+@pytest.mark.parametrize("env, expected", [
+    ({}, {}),
+    ({"E2E_LOOK_AHEAD_DAYS": ""}, {}),
+    ({"E2E_LOOK_AHEAD_DAYS": "2"}, {"look_ahead_days": 2}),
 ])
-def test_in_season(day: dt.date, expected: bool) -> None:
-    """Non-empty odds are only required Sep through mid-Feb."""
-    assert mfl_board.in_season(day) is expected
+def test_gather_event_carries_optional_look_ahead(env: dict, expected: dict) -> None:
+    """E2E_LOOK_AHEAD_DAYS previews a later window; it never sets the preview (email) flag."""
+    assert mfl_board.gather_event(env) == expected
 
 
-def test_expected_subject_matches_poster_week_math(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Subject uses the poster's own week computation."""
-    import post
-    monkeypatch.setattr(post, "get_current_nfl_season_first_day",
-                        lambda: dt.datetime(2026, 9, 10, 7, tzinfo=UTC))
-    assert mfl_board.expected_subject(dt.datetime(2026, 11, 11, 22, tzinfo=UTC)) == "Week 10: Three-Leg Parlay"
+def test_gather_event_rejects_garbage() -> None:
+    """A typo must fail the run, not silently test today's window."""
+    with pytest.raises(ValueError):
+        mfl_board.gather_event({"E2E_LOOK_AHEAD_DAYS": "two"})

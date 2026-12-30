@@ -36,10 +36,33 @@ we could have two virtual environments in the repo root directory - one for CDK 
 the lambda. This would require switching virtual envs whenever the dev switches focus from CDK
 to lambda and vice versa.
 
-# Long Term Storage Opportunities
+# What gets posted
 
-1. API Host
-1. NFL year start date
+Terms are defined in [GLOSSARY.md](GLOSSARY.md). The gather lambda owns the calendar: it counts
+Tuesday-to-Monday weeks from the Tuesday after Labor Day and hands the subject and body to the poster.
+
+| Window | Subject | An Unpriced Game... |
+|---|---|---|
+| Regular-Season Weeks 1-18 | `Week N: Three-Leg Parlay` | is left out of the post |
+| Playoff Rounds | `Wild Card: Pick'em`, `Divisional: Pick'em`, `Conference Championships: Pick'em`, `Super Bowl: Pick'em` | blocks the post |
+| Gap week, after the Super Bowl, off-season, or no games | nothing is posted | - |
+
+# Email
+
+Each stack has its own SNS topic (stack output `AlertTopicArn`). CloudFormation creates the topic only;
+subscribe once by hand per stack and click the confirmation link, so no address is in the repo:
+
+```
+aws sns subscribe --topic-arn <AlertTopicArn> --protocol email --notification-endpoint <you@example.com>
+```
+
+- **Prod** emails whenever a post that was due did not go out (Unpriced Game in a Playoff Round, odds API
+  down, MFL login or post failure). The email has the reason and the `aws lambda invoke` command to post
+  by hand once it is fixed. Nothing retries automatically. A successful post sends nothing.
+- **Test** runs a preview every Monday at 22:00 UTC in January and February. It looks two days ahead, so
+  it builds exactly what prod will post on Wednesday, posts it to copy league 22744 and emails the round,
+  the full post text and a link, or the reason it failed. It is silent unless that Wednesday is in a
+  Playoff Round. CI and manual e2e runs never send email.
 
 # Config (SSM Parameter Store)
 
@@ -56,13 +79,15 @@ CloudFormation can't create SecureStrings, so it's created once by hand:
 }
 ```
 
+`nfl-api-key` (RapidAPI schedule) is no longer read; the season calendar is computed.
+
 
 # Stacks
 
 | Stack | League | Schedule | Deployed by |
 |---|---|---|---|
 | `MflOddsPosterStack` | 15781 (prod) | Wed 22:00 UTC, Sep-Feb | CI, on merge to `main` after e2e passes |
-| `MflOddsPosterStackTest` | 22744 (MFL copy league) | none | CI, on every PR and push to `main` |
+| `MflOddsPosterStackTest` | 22744 (MFL copy league) | Mon 22:00 UTC, Jan-Feb (playoff preview) | CI, on every PR and push to `main` |
 | `MflOddsPosterCiStack` | - | - | by hand, once (GitHub OIDC role) |
 
 # Tests
@@ -76,6 +101,10 @@ All changes are test-driven: write the failing test first.
   `cdk deploy MflOddsPosterStackTest`.
   It refuses to run unless the deployed poster targets league 22744.
   "Notify on new message board post" is turned off for every team in the copy league.
+- `E2E_LOOK_AHEAD_DAYS=2 AWS_PROFILE=pmfl pytest -m e2e` builds the post for the window two days from
+  now with live odds, e.g. on a Monday to check Wednesday's Playoff Round on the copy league.
+- When nothing is due (gap week, off-season) e2e passes by proving no thread was created. An Unpriced
+  Game in a Playoff Round fails e2e and names the game.
 
 # CI/CD (`.github/workflows/ci-cd.yaml`)
 
